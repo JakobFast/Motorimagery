@@ -1,0 +1,12 @@
+# Ignoriere Python-Cache
+__pycache__/
+*.pyc
+
+# Ignoriere virtuelle Umgebungen (falls ihr uv/venv nutzt)
+.venv/
+
+# Ignoriere Datensätze, falls sie aus Versehen hier landen
+*.txt
+*.mat
+*.csv
+data/
