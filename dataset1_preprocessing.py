@@ -16,7 +16,7 @@ class BCIVDataset1_100Hz_Preprocessing(Dataset):
         self.tmax = tmax
         self.unsqueeze_channel = unsqueeze_channel
         
-        # Automatische Ermittlung der zugehörigen Marker- und Info-Dateien
+        # Ermittlung der zugehörigen Marker- und Info-Dateien
         if "cnt.txt" in cnt_path:
             self.mrk_path = cnt_path.replace("cnt.txt", "mrk.txt")
             self.nfo_path = cnt_path.replace("cnt.txt", "nfo.txt")
@@ -26,15 +26,18 @@ class BCIVDataset1_100Hz_Preprocessing(Dataset):
         self.X, self.y = self._process_100hz_data()
 
     def _process_100hz_data(self):
-        # 1. Kanalnamen aus nfo.txt auslesen
+        # 1. Kanalnamen und Klassennamen aus nfo.txt auslesen
         ch_names = None
+        class_names = None
         if os.path.exists(self.nfo_path):
             with open(self.nfo_path, "r", encoding="utf-8", errors="ignore") as f:
                 for line in f:
                     if line.strip().startswith("clab:"):
                         raw_clab = line.split(":", 1)[1]
                         ch_names = raw_clab.replace(",", " ").split()
-                        break
+                    elif line.strip().startswith("classes:"):
+                        raw_classes = line.split(":", 1)[1]
+                        class_names = raw_classes.replace(",", " ").split()
         
         # 2. Laden der 100 Hz EEG-Daten
         print(f"Lade 100 Hz EEG-Daten: {os.path.basename(self.cnt_path)}")
@@ -58,20 +61,62 @@ class BCIVDataset1_100Hz_Preprocessing(Dataset):
         # 4. Frequenzfilterung (Mu/Beta Band)
         print(f"Filtere Daten zwischen {self.l_freq} Hz und {self.h_freq} Hz...")
         raw.filter(l_freq=self.l_freq, h_freq=self.h_freq, fir_design='firwin', verbose=False)
+
+        # Z-Standardisierung pro Kanal
+        # Bringt alle Probanden auf den gleichen Amplituden-Maßstab
+        eeg_data = raw.get_data()
+        means = np.mean(eeg_data, axis=1, keepdims=True)
+        stds = np.std(eeg_data, axis=1, keepdims=True)
+        eeg_data = (eeg_data - means) / (stds + 1e-8)
+        raw = mne.io.RawArray(eeg_data, raw.info, verbose=False)
         
-        # 5. Marker laden 
+        # 5. Marker laden & 4-Klassen-System bauen (0: Rest, 1: left, 2: right, 3: foot)
         print(f"Lade Event-Marker: {os.path.basename(self.mrk_path)}")
         df_mrk = pd.read_csv(self.mrk_path, sep=r'\s+', header=None)
-        
-        raw_indices = df_mrk[0].values
+
+        raw_indices = df_mrk[0].values.astype(int)
         raw_labels = df_mrk[1].values
-        
-        # Transformation von [-1, 1] zu [0, 1] für CrossEntropyLoss
-        adjusted_labels = np.where(raw_labels == -1, 0, 1)
-        
-        events = np.zeros((len(raw_indices), 3), dtype=int)
-        events[:, 0] = raw_indices.astype(int)
-        events[:, 2] = adjusted_labels
+
+        # Globales Wörterbuch für die ID-Zuweisung aller Probanden
+        global_mapping = {
+            "left": 1,
+            "right": 2,
+            "foot": 3,
+            "feet": 3
+        }
+
+        # Dynamisches Mapping basierend auf der nfo-Datei des aktuellen Subjekts
+        if class_names is not None and len(class_names) == 2:
+            # Marker -1 entspricht der ersten genannten Klasse, Marker 1 der zweiten
+            label_neg1_mapped = global_mapping.get(class_names[0].lower().strip(), 1)
+            label_pos1_mapped = global_mapping.get(class_names[1].lower().strip(), 2)
+            print(f"-> Mapping für dieses Subjekt: Marker -1 = {class_names[0]} (ID {label_neg1_mapped}), Marker 1 = {class_names[1]} (ID {label_pos1_mapped})")
+        else:
+            raise ValueError(
+                f"Keine oder unvollständige Klassen-Informationen in '{os.path.basename(self.nfo_path)}' gefunden! "
+                f"Erwartet wurden genau 2 Klassen, gefunden: {class_names}"
+            )
+
+        # Labels global umschlüsseln
+        adjusted_labels = np.where(raw_labels == -1, label_neg1_mapped, label_pos1_mapped)
+
+        # Rest-Marker 4 Sekunden nach dem Motor-Imagery-Cue setzen
+        rest_indices = raw_indices + int(4.0 * self.sfreq)
+
+        # Sicherstellen, dass die Rest-Epochen nicht über das Datenende hinausragen
+        samples_needed = int(self.tmax * self.sfreq)
+        valid_rest_mask = rest_indices < (n_samples - samples_needed)
+
+        rest_indices = rest_indices[valid_rest_mask]
+        rest_labels = np.zeros(len(rest_indices), dtype=int)
+
+        # Events zusammenführen
+        mi_events = np.column_stack((raw_indices, np.zeros_like(raw_indices), adjusted_labels))
+        rest_events = np.column_stack((rest_indices, np.zeros_like(rest_indices), rest_labels))
+        events = np.vstack((mi_events, rest_events))
+
+        # Chronologisch sortieren
+        events = events[events[:, 0].argsort()]
         
         # 6. Slicing in Epochen
         print(f"Schneide Fenster von {self.tmin}s bis {self.tmax}s nach dem Cue...")
@@ -91,8 +136,8 @@ class BCIVDataset1_100Hz_Preprocessing(Dataset):
             X_tensor = X_tensor.unsqueeze(1)
             
         print("-> Pipeline erfolgreich abgeschlossen!")
-        print(f"   Features (X) Form: {X_tensor.shape}")
-        print(f"   Labels (y) Form:   {y_tensor.shape}\n")
+        print(f"   Features (X) Form: {X_tensor.shape}, [Epochen, Kanäle, EEG-Kanäle, Zeitpunkte]")
+        print(f"   Labels (y) Form:   {y_tensor.shape}, Enthält Klassen: {np.unique(y_np)}\n")
         
         return X_tensor, y_tensor
 
@@ -113,11 +158,11 @@ if __name__ == "__main__":
             l_freq=8.0, 
             h_freq=30.0,
             tmin=0.0,       
-            tmax=4.0,       
+            tmax=4.0,   
             unsqueeze_channel=True
         )
         
-        train_loader = DataLoader(eeg_dataset, batch_size=16, shuffle=True)
+        train_loader = DataLoader(eeg_dataset, batch_size=32, shuffle=True)
         
         for X_batch, y_batch in train_loader:
             print(f"  X_batch Form: {X_batch.shape} -> [Batchgröße, Kanäle, Höhe, Breite]")
