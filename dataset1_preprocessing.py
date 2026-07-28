@@ -134,6 +134,10 @@ class BCIVDataset1_100Hz_Preprocessing(Dataset):
         # Dimension für 2D-CNNs anpassen [Epochen, Kanäle, Höhe, Breite]
         if self.unsqueeze_channel:
             X_tensor = X_tensor.unsqueeze(1)
+
+        # Kanalnamen als Attribut speichern (Reihenfolge entspricht X_tensor-Kanalachse,
+        # da MNE die Ordnung durch Filter/Epoching hindurch beibehält)
+        self.ch_names = ch_names
             
         print("-> Pipeline erfolgreich abgeschlossen!")
         print(f"   Features (X) Form: {X_tensor.shape}, [Epochen, Kanäle, EEG-Kanäle, Zeitpunkte]")
