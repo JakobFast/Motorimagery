@@ -1,7 +1,7 @@
 """
 Analysiert die Wichtigkeit einzelner EEG-Elektroden für die Motor-Imagery-Klassifikation.
 
-Enthält zwei Ansätze:
+Enthält drei Ansätze:
 
 1. DIREKTER VERGLEICH (run_channel_comparison_pipeline)
    Trainiert das EEGNet einmal mit allen Kanälen und einmal nur mit C3/Cz/C4
@@ -12,6 +12,13 @@ Enthält zwei Ansätze:
    mischt pro Kanal die Werte über die Test-Samples hinweg zufällig durch und misst
    den Accuracy-Abfall. Größerer Abfall = wichtigerer Kanal.
 
+3. CAPTUM-EXPLAINABILITY (channel_attribution_captum)
+   Saliency: Berechnet den Gradienten der Modell-Ausgabe bezüglich des Inputs.
+   Integrated Gradients (IG): Nicht nur ein einzelner Gradient an einem Punkt,
+   sondern der Mittelwert über einen Pfad von einem Eingang zum echten Input.
+   Das ist feiner als Permutation Importance, weil es nicht nur
+   einen Gesamt-Effekt pro Kanal, sondern eine Beitrag
+   pro Sample und Zeitpunkt liefert.
 """
 
 import os
@@ -21,6 +28,12 @@ import torch
 import matplotlib.pyplot as plt
 from matplotlib.patches import Patch
 from torch.utils.data import Dataset, DataLoader, random_split, ConcatDataset
+
+try:
+    from scipy.stats import spearmanr
+    _HAS_SCIPY = True
+except ImportError:
+    _HAS_SCIPY = False
 
 from architektur import EEGNet, train_model
 from evaluation import evaluate_model
@@ -84,7 +97,34 @@ def assert_consistent_channel_order(individual_datasets):
 
 
 # ============================================================
-# 2. Direkter Vergleich: Alle Kanäle vs. nur C3/Cz/C4
+# 2. Allgemeine Hilfsfunktionen
+# ============================================================
+def _collect_loader(loader):
+    """Sammelt alle Batches eines DataLoaders in Tensoren."""
+    all_X, all_y = [], []
+    for X, y in loader:
+        all_X.append(X)
+        all_y.append(y)
+    return torch.cat(all_X, dim=0), torch.cat(all_y, dim=0)
+
+
+def _ensure_output_dir():
+    os.makedirs("output", exist_ok=True)
+
+
+def _motor_channel_colors(names):
+    """Farbkodierung für Motor-Kanäle (C3/Cz/C4)."""
+    motor_channels = {"C3", "CZ", "C4"}
+    return ["#C44E52" if str(name).upper() in motor_channels else "#4C72B0" for name in names]
+
+
+def _save_figure(filename):
+    _ensure_output_dir()
+    plt.savefig(os.path.join("output", filename), dpi=300)
+
+
+# ============================================================
+# 3. Direkter Vergleich: Alle Kanäle vs. nur C3/Cz/C4
 # ============================================================
 def run_channel_comparison_pipeline(
     data_dir, epochs=50, lr=0.0005, seed=42
@@ -172,7 +212,7 @@ def run_channel_comparison_pipeline(
 
 
 # ============================================================
-# 3. Permutation Importance: Rangliste ALLER Kanäle
+# 4. Permutation Importance: Rangliste ALLER Kanäle
 # ============================================================
 def _compute_accuracy(model, X, y, device):
     model.eval()
@@ -182,7 +222,7 @@ def _compute_accuracy(model, X, y, device):
         return (preds == y.to(device)).float().mean().item()
 
 
-def channel_permutation_importance(model, test_loader, device, ch_names, n_repeats=5):
+def channel_permutation_importance(model, test_loader, device, ch_names, n_repeats=15):
     """
     Misst pro Kanal den Accuracy-Abfall, wenn dessen Werte über die
     Test-Samples hinweg zufällig durchmischt werden (Permutation Importance).
@@ -191,14 +231,7 @@ def channel_permutation_importance(model, test_loader, device, ch_names, n_repea
     """
     model.eval()
 
-    # Alle Test-Batches einmal einsammeln, damit wir nicht mehrfach iterieren müssen
-    all_X, all_y = [], []
-    for X_batch, y_batch in test_loader:
-        all_X.append(X_batch)
-        all_y.append(y_batch)
-    all_X = torch.cat(all_X, dim=0)
-    all_y = torch.cat(all_y, dim=0)
-
+    all_X, all_y = _collect_loader(test_loader)
     n_channels = all_X.shape[2]  # X shape: (N, 1, chans, samples)
     baseline_acc = _compute_accuracy(model, all_X, all_y, device)
     print(f"Baseline-Accuracy (ohne Permutation): {baseline_acc*100:.2f}%")
@@ -212,7 +245,7 @@ def channel_permutation_importance(model, test_loader, device, ch_names, n_repea
             X_perm[:, :, ch, :] = X_perm[perm_idx][:, :, ch, :]
             acc = _compute_accuracy(model, X_perm, all_y, device)
             drops.append(baseline_acc - acc)
-        importances[ch] = np.mean(drops)
+        importances[ch] = np.median(drops)
 
     # Ranking ausgeben
     order = np.argsort(importances)[::-1]
@@ -225,7 +258,145 @@ def channel_permutation_importance(model, test_loader, device, ch_names, n_repea
 
 
 # ============================================================
-# 4. Plot-Funktionen
+# 5. Captum-basierte Kanal-Attribution
+# ============================================================
+def _average_saliency_over_noise(explainer, X_batch, target_batch,
+                                 n_noise_samples=10, noise_scale=0.01):
+    """Saliency über mehrere verrauschte Varianten mitteln."""
+    base_std = X_batch.std().detach().clamp(min=1e-6)
+    noise_std = noise_scale * base_std
+
+    attributions = []
+    for _ in range(n_noise_samples):
+        X_noisy = X_batch + torch.randn_like(X_batch) * noise_std
+        attr = explainer.attribute(X_noisy, target=target_batch, abs=True)
+        attributions.append(attr)
+
+    return torch.stack(attributions, dim=0).mean(dim=0)
+
+
+def _average_ig_over_baselines(explainer, X_batch, target_batch,
+                               n_baselines=5, baseline_scale=0.01, ig_steps=50):
+    """Integrated Gradients über mehrere Baselines mitteln."""
+    baselines = [torch.zeros_like(X_batch)]
+
+    if n_baselines > 1:
+        base_std = X_batch.std().detach().clamp(min=1e-6)
+        scale = baseline_scale * base_std
+        for _ in range(n_baselines - 1):
+            baselines.append(torch.randn_like(X_batch) * scale)
+
+    attributions = []
+    for baseline in baselines:
+        attr = explainer.attribute(
+            X_batch,
+            baselines=baseline,
+            target=target_batch,
+            n_steps=ig_steps,
+        )
+        attributions.append(attr.abs())
+
+    return torch.stack(attributions, dim=0).mean(dim=0)
+
+
+def channel_attribution_captum(
+    model, test_loader, device, ch_names, method="ig",
+    batch_size=32, ig_steps=50,
+    saliency_noise_samples=10, saliency_noise_scale=0.01,
+    ig_baselines=5, ig_baseline_scale=0.01
+):
+    """
+    method: "saliency" oder "ig" (Integrated Gradients).
+
+    Saliency wird über mehrere Noise-Varianten gemittelt.
+    IG wird über mehrere Baselines gemittelt.
+    """
+    from captum.attr import Saliency, IntegratedGradients
+
+    model.eval()
+    all_X, _ = _collect_loader(test_loader)
+    all_X = all_X.to(device)
+
+    with torch.no_grad():
+        preds = torch.argmax(model(all_X), dim=1)
+
+    if method == "saliency":
+        explainer = Saliency(model)
+    elif method == "ig":
+        explainer = IntegratedGradients(model)
+    else:
+        raise ValueError(f"Unbekannte Methode: '{method}'. Nutze 'saliency' oder 'ig'.")
+
+    n_channels = all_X.shape[2]
+    channel_scores = np.zeros(n_channels)
+
+    for i in range(0, all_X.size(0), batch_size):
+        X_batch = all_X[i:i + batch_size].clone().detach().requires_grad_(True)
+        target_batch = preds[i:i + batch_size]
+
+        if method == "saliency":
+            attr = _average_saliency_over_noise(
+                explainer,
+                X_batch,
+                target_batch,
+                n_noise_samples=saliency_noise_samples,
+                noise_scale=saliency_noise_scale,
+            )
+        else:
+            attr = _average_ig_over_baselines(
+                explainer,
+                X_batch,
+                target_batch,
+                n_baselines=ig_baselines,
+                baseline_scale=ig_baseline_scale,
+                ig_steps=ig_steps,
+            )
+
+        channel_scores += attr.sum(dim=(0, 1, 3)).detach().cpu().numpy()
+
+    channel_scores /= all_X.size(0)
+
+    order = np.argsort(channel_scores)[::-1]
+    label = "Saliency" if method == "saliency" else "Integrated Gradients"
+    print(f"\n{'=' * 60}\nKANAL-WICHTIGKEIT ({label})\n{'=' * 60}")
+    for rank, ch in enumerate(order[:15], start=1):
+        marker = " <-- Motor-Kanal" if ch_names[ch].upper() in ("C3", "CZ", "C4") else ""
+        print(f"{rank:2d}. {ch_names[ch]:6s}  Attribution: {channel_scores[ch]:8.4f}{marker}")
+
+    return channel_scores, order
+
+
+def compare_importance_rankings(ch_names, ranking_dict):
+    """
+    ranking_dict: {"Permutation": order_array, "IG": order_array, ...}
+    Jeder order_array ist eine Kanal-Index-Rangliste wie von den obigen
+    Funktionen zurückgegeben (order[0] = wichtigster Kanal).
+
+    Gibt paarweise Spearman-Rangkorrelationen aus.
+    """
+    labels = list(ranking_dict.keys())
+    print(f"\n{'=' * 60}\nVERGLEICH DER METHODEN (Top-10 Kanäle)\n{'=' * 60}")
+    for label, order in ranking_dict.items():
+        top10 = [ch_names[i] for i in order[:10]]
+        print(f"{label:15s}: {top10}")
+
+    if not _HAS_SCIPY or len(labels) < 2:
+        if not _HAS_SCIPY:
+            print("\n(scipy nicht installiert - keine Rangkorrelation berechnet)")
+        return
+
+    print(f"\nSpearman-Rangkorrelation zwischen den Methoden:")
+    n_channels = len(ch_names)
+    for i in range(len(labels)):
+        for j in range(i + 1, len(labels)):
+            rank_i = np.argsort(ranking_dict[labels[i]])
+            rank_j = np.argsort(ranking_dict[labels[j]])
+            corr, _ = spearmanr(rank_i, rank_j)
+            print(f"  {labels[i]:15s} <-> {labels[j]:15s}: rho = {corr:.3f}")
+
+
+# ============================================================
+# 6. Plot-Funktionen
 # ============================================================
 def plot_channel_comparison(results):
     """Plot für den direkten Vergleich der Accuracy."""
@@ -234,21 +405,21 @@ def plot_channel_comparison(results):
 
     plt.figure(figsize=(8, 6))
     bars = plt.bar(labels, accuracies, color=['#4C72B0', '#55A868'], width=0.5, edgecolor='black')
-    
+
     plt.ylabel('Test Accuracy (%)', fontsize=12)
     plt.title('Direkter Vergleich: Alle Kanäle vs. Motor-Kanäle (C3/Cz/C4)', fontsize=14)
-    plt.ylim(0, max(accuracies) + 15) # Etwas Platz nach oben für die Text-Labels lassen
+    plt.ylim(0, max(accuracies) + 15)
 
-    # Prozentwerte auf den Balken anzeigen
     for bar in bars:
         yval = bar.get_height()
-        plt.text(bar.get_x() + bar.get_width()/2, yval + 1, 
+        plt.text(bar.get_x() + bar.get_width()/2, yval + 1,
                  f'{yval:.2f}%', ha='center', va='bottom', fontweight='bold', fontsize=11)
 
     plt.grid(axis='y', linestyle='--', alpha=0.7)
     plt.tight_layout()
-    plt.savefig("output/channel_comparison_accuracy.png", dpi=300)
+    _save_figure("channel_comparison_accuracy.png")
     plt.show()
+
 
 def plot_permutation_importance(importances, order, ch_names, top_n=20):
     """Balkendiagramm der wichtigsten Kanäle laut Permutation Importance."""
@@ -256,18 +427,13 @@ def plot_permutation_importance(importances, order, ch_names, top_n=20):
     top_names = [ch_names[i] for i in top_indices]
     top_importances = [importances[i] * 100 for i in top_indices]
 
-    # Motor-Kanäle farblich abheben
-    motor_channels = ["C3", "CZ", "C4"]
-    colors = ['#C44E52' if name.upper() in motor_channels else '#4C72B0' for name in top_names]
-
     plt.figure(figsize=(12, 6))
-    bars = plt.bar(top_names, top_importances, color=colors, edgecolor='black')
-    
+    bars = plt.bar(top_names, top_importances, color=_motor_channel_colors(top_names), edgecolor='black')
+
     plt.ylabel('Accuracy-Abfall in % (höher = wichtiger)', fontsize=12)
     plt.title(f'Permutation Importance: Die {top_n} wichtigsten Kanäle', fontsize=14)
     plt.xticks(rotation=45, ha='right', fontsize=11)
-    
-    # Legende hinzufügen
+
     legend_elements = [
         Patch(facecolor='#C44E52', edgecolor='black', label='Motor-Kanäle (C3, Cz, C4)'),
         Patch(facecolor='#4C72B0', edgecolor='black', label='Sonstige Kanäle')
@@ -276,19 +442,77 @@ def plot_permutation_importance(importances, order, ch_names, top_n=20):
 
     plt.grid(axis='y', linestyle='--', alpha=0.7)
     plt.tight_layout()
-    plt.savefig("output/permutation_importance.png", dpi=300)
+    _save_figure("permutation_importance.png")
+    plt.show()
+
+
+def plot_attribution_importance(scores, order, ch_names, method_label, top_n=20):
+    """Balkendiagramm der wichtigsten Kanäle laut Captum-Attribution."""
+    top_indices = order[:top_n]
+    top_names = [ch_names[i] for i in top_indices]
+    top_scores = [scores[i] for i in top_indices]
+
+    plt.figure(figsize=(12, 6))
+    bars = plt.bar(top_names, top_scores, color=_motor_channel_colors(top_names), edgecolor='black')
+
+    plt.ylabel(f'{method_label}-Attribution (höher = wichtiger)', fontsize=12)
+    plt.title(f'{method_label}: Die {top_n} wichtigsten Kanäle', fontsize=14)
+    plt.xticks(rotation=45, ha='right', fontsize=11)
+
+    legend_elements = [
+        Patch(facecolor='#C44E52', edgecolor='black', label='Motor-Kanäle (C3, Cz, C4)'),
+        Patch(facecolor='#4C72B0', edgecolor='black', label='Sonstige Kanäle')
+    ]
+    plt.legend(handles=legend_elements, loc='upper right', fontsize=11)
+
+    plt.grid(axis='y', linestyle='--', alpha=0.7)
+    plt.tight_layout()
+    safe_name = method_label.lower().replace(" ", "_")
+    _save_figure(f"{safe_name}_importance.png")
+    plt.show()
+
+
+def plot_methods_side_by_side(ch_names, results_dict, top_n=15):
+    """
+    results_dict: {"Permutation": (scores, order), "IG": (scores, order), ...}
+    Zeigt alle Methoden in Subplots nebeneinander, normiert auf [0, 1] pro
+    Methode, damit die unterschiedlichen Skalen (Accuracy-Abfall vs.
+    Gradienten-Attribution) vergleichbar sind.
+    """
+    n_methods = len(results_dict)
+    fig, axes = plt.subplots(1, n_methods, figsize=(6 * n_methods, 6), sharey=True)
+    if n_methods == 1:
+        axes = [axes]
+
+    for ax, (label, (scores, order)) in zip(axes, results_dict.items()):
+        top_indices = order[:top_n]
+        top_names = [ch_names[i] for i in top_indices]
+        raw = np.array([scores[i] for i in top_indices], dtype=float)
+        normed = raw / raw.max() if raw.max() > 0 else raw
+        colors = _motor_channel_colors(top_names)
+
+        ax.bar(top_names, normed, color=colors, edgecolor='black')
+        ax.set_title(label, fontsize=13)
+        ax.set_xticks(range(len(top_names)))
+        ax.set_xticklabels(top_names, rotation=45, ha='right', fontsize=10)
+        ax.grid(axis='y', linestyle='--', alpha=0.7)
+
+    axes[0].set_ylabel('Normierte Wichtigkeit', fontsize=12)
+    fig.suptitle('Methodenvergleich: Kanal-Wichtigkeit', fontsize=15)
+    plt.tight_layout()
+    _save_figure("methods_comparison.png")
     plt.show()
 
 
 # ============================================================
-# 5. Beispiel-Aufruf
+# 7. Aufruf
 # ============================================================
 if __name__ == "__main__":
     DATA_DIRECTORY = "Datensatz/BCICIV_1_asc"
 
     # Schritt 1: Direkter Vergleich (alle Kanäle vs. C3/Cz/C4)
     results = run_channel_comparison_pipeline(DATA_DIRECTORY, epochs=50, lr=0.0005)
-    
+
     # Plot 1 aufrufen
     plot_channel_comparison(results)
 
@@ -308,8 +532,36 @@ if __name__ == "__main__":
     ch_names = _tmp_dataset.ch_names
 
     baseline_acc, importances, order = channel_permutation_importance(
-        full_model, full_test_loader, device, ch_names, n_repeats=5
+        full_model, full_test_loader, device, ch_names, n_repeats=10
     )
-    
+
     # Plot 2 aufrufen
     plot_permutation_importance(importances, order, ch_names, top_n=20)
+
+    # Integrated Gradients
+    ig_scores, ig_order = channel_attribution_captum(
+        full_model, full_test_loader, device, ch_names, method="ig"
+    )
+    plot_attribution_importance(ig_scores, ig_order, ch_names, "Integrated Gradients")
+
+    # Saliency
+    sal_scores, sal_order = channel_attribution_captum(
+        full_model, full_test_loader, device, ch_names, method="saliency"
+    )
+    plot_attribution_importance(sal_scores, sal_order, ch_names, "Saliency")
+
+    # Ranglisten vergleichen
+    rankings = {
+        "Permutation": order,
+        "Integrated Gradients": ig_order,
+        "Saliency": sal_order,
+    }
+    compare_importance_rankings(ch_names, rankings)
+
+    # Seite an Seite plotten
+    results_for_plot = {
+        "Permutation": (importances, order),
+        "Integrated Gradients": (ig_scores, ig_order),
+        "Saliency": (sal_scores, sal_order),
+    }
+    plot_methods_side_by_side(ch_names, results_for_plot)
