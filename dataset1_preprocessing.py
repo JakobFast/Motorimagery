@@ -5,8 +5,11 @@ import mne
 import torch
 from torch.utils.data import Dataset, DataLoader
 
+class SkipSubjectError(Exception):
+    pass
+
 class BCIVDataset1_100Hz_Preprocessing(Dataset):
-    def __init__(self, cnt_path, l_freq=8.0, h_freq=30.0, tmin=0.0, tmax=4.0, unsqueeze_channel=True):
+    def __init__(self, cnt_path, l_freq=8.0, h_freq=30.0, tmin=0.0, tmax=4.0, unsqueeze_channel=True, exclude_foot=False):
 
         self.cnt_path = cnt_path
         self.sfreq = 100.0  
@@ -15,8 +18,8 @@ class BCIVDataset1_100Hz_Preprocessing(Dataset):
         self.tmin = tmin
         self.tmax = tmax
         self.unsqueeze_channel = unsqueeze_channel
+        self.exclude_foot = exclude_foot
         
-        # Ermittlung der zugehörigen Marker- und Info-Dateien
         if "cnt.txt" in cnt_path:
             self.mrk_path = cnt_path.replace("cnt.txt", "mrk.txt")
             self.nfo_path = cnt_path.replace("cnt.txt", "nfo.txt")
@@ -38,7 +41,13 @@ class BCIVDataset1_100Hz_Preprocessing(Dataset):
                     elif line.strip().startswith("classes:"):
                         raw_classes = line.split(":", 1)[1]
                         class_names = raw_classes.replace(",", " ").split()
-        
+
+        # Überprüfen, ob Fuß (foot/feet) dabei ist und ggf. abbrechen
+        if class_names is not None:
+            has_foot = any(c.lower().strip() in ['foot', 'feet'] for c in class_names)
+            if self.exclude_foot and has_foot:
+                raise SkipSubjectError(f"Subjekt enthält Klasse 'foot' ({class_names}).")
+
         # 2. Laden der 100 Hz EEG-Daten
         print(f"Lade 100 Hz EEG-Daten: {os.path.basename(self.cnt_path)}")
         df_cnt = pd.read_csv(self.cnt_path, sep=r'\s+', header=None)

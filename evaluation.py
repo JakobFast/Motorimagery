@@ -14,15 +14,13 @@ def plot_training_history(train_losses, val_losses):
     plt.tight_layout()
     plt.show()
 
-
-def evaluate_model(model, test_loader, device):
+def evaluate_model(model, test_loader, device, num_classes=4):
     model.eval()   # deaktiviert Dropout-Layer und Batch-Normalization
     criterion = nn.CrossEntropyLoss()
     test_loss = 0.0
     test_correct = 0
     
-    # Auf 4 Klassen erweitert
-    num_classes = 4
+    # Tensoren passen sich jetzt dynamisch der Klassenanzahl an
     tp_tensor = torch.zeros(num_classes, device=device)
     fp_tensor = torch.zeros(num_classes, device=device)
     fn_tensor = torch.zeros(num_classes, device=device)
@@ -37,7 +35,7 @@ def evaluate_model(model, test_loader, device):
             _, preds = torch.max(outputs, 1)
             test_correct += torch.sum(preds == y_batch.data)
             
-            # One-vs-All Berechnung für jede der 4 Klassen
+            # One-vs-All Berechnung für jede vorhandene Klasse
             for c in range(num_classes):
                 tp_tensor[c] += torch.sum((preds == c) & (y_batch == c))
                 fp_tensor[c] += torch.sum((preds == c) & (y_batch != c))
@@ -64,7 +62,7 @@ def evaluate_model(model, test_loader, device):
         recall.append(r)
         f1_score.append(f1)
         
-    # Globales Namens-Mapping für die Auswertung
+    # Globales Namens-Mapping für die Auswertung (wird bis num_classes iteriert)
     class_names = {
         0: "KLASSE 0 (Rest)",
         1: "KLASSE 1 (Left Hand)",
@@ -77,6 +75,7 @@ def evaluate_model(model, test_loader, device):
     print(f"   Gesamt-Accuracy:               {avg_acc*100:.2f}%")
     print(f"   Durchschnittlicher Test Loss:  {avg_loss:.4f}")
     
+    # Iteriert nur über die tatsächliche Anzahl (0, 1, 2, wenn num_classes=3)
     for c in range(num_classes):
         print("-" * 60)
         print(f"   {class_names[c]}:")
