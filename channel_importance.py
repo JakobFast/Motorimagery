@@ -1,27 +1,22 @@
 """
 Analysiert die Wichtigkeit einzelner EEG-Elektroden für die Motor-Imagery-Klassifikation.
-Erweitert: Führt das Training und die Evaluation über 5 verschiedene Seeds aus und
+Führt das Training und die Evaluation über 11 verschiedene Seeds aus und
 mittelt am Ende die Ergebnisse, um robustere Aussagen zu erhalten.
 
 Enthält drei Ansätze:
 
 1. DIREKTER VERGLEICH (run_channel_comparison_pipeline)
    Trainiert das EEGNet einmal mit allen Kanälen und einmal nur mit C3/Cz/C4
-   auf identischem Train/Val/Test-Split -> direkter Accuracy-Vergleich.
+   auf identischem Train/Val/Test-Split
 
 2. PERMUTATION IMPORTANCE (channel_permutation_importance)
    Nimmt ein bereits trainiertes Modell, mischt pro Kanal die Werte über die
    Test-Samples hinweg zufällig durch und misst den Accuracy-Abfall.
-   Größerer Abfall = wichtigerer Kanal.
 
 3. CAPTUM-EXPLAINABILITY (channel_attribution_captum)
    Saliency: Berechnet den Gradienten der Modell-Ausgabe bezüglich des Inputs.
    Integrated Gradients (IG): Nicht nur ein einzelner Gradient an einem Punkt,
    sondern der Mittelwert über einen Pfad von einem Eingang zum echten Input.
-   Das ist feiner als Permutation Importance, weil es nicht nur
-   einen Gesamt-Effekt pro Kanal, sondern eine Beitrag
-   pro Sample und Zeitpunkt liefert.
-
 """
 
 import os
@@ -109,15 +104,13 @@ def _save_figure(filename):
 # ============================================================
 # 3. Direkter Vergleich: Alle Kanäle vs. nur C3/Cz/C4
 # ============================================================
-def run_channel_comparison_pipeline(global_dataset, ch_names, n_samples, device, epochs=50, lr=0.0005, seed=42, nb_classes=2):
+def run_channel_comparison_pipeline(global_dataset, ch_names, n_samples, device, epochs=50, lr=0.0008, seed=42, nb_classes=2):
     """
-    Trainiert das EEGNet zweimal auf demselben Split (mit gegebenem Seed):
+    Trainiert das EEGNet zweimal auf demselben Split:
       - mit allen verfügbaren Kanälen
       - nur mit C3, Cz, C4
     """
     n_channels = len(ch_names)
-    
-    # Setze Seeds für Reproduzierbarkeit des Splits und der Modell-Initialisierung
     torch.manual_seed(seed)
     np.random.seed(seed)
 
@@ -137,13 +130,13 @@ def run_channel_comparison_pipeline(global_dataset, ch_names, n_samples, device,
     for label, chans_used, indices in configs:
         print(f"--- Training: {label} ---")
         if indices is not None:
-            train_loader = DataLoader(ChannelSubsetDataset(train_set, indices), batch_size=32, shuffle=True)
-            val_loader = DataLoader(ChannelSubsetDataset(val_set, indices), batch_size=32, shuffle=False)
-            test_loader = DataLoader(ChannelSubsetDataset(test_set, indices), batch_size=32, shuffle=False)
+            train_loader = DataLoader(ChannelSubsetDataset(train_set, indices), batch_size=16, shuffle=True)
+            val_loader = DataLoader(ChannelSubsetDataset(val_set, indices), batch_size=16, shuffle=False)
+            test_loader = DataLoader(ChannelSubsetDataset(test_set, indices), batch_size=16, shuffle=False)
         else:
-            train_loader = DataLoader(train_set, batch_size=32, shuffle=True)
-            val_loader = DataLoader(val_set, batch_size=32, shuffle=False)
-            test_loader = DataLoader(test_set, batch_size=32, shuffle=False)
+            train_loader = DataLoader(train_set, batch_size=16, shuffle=True)
+            val_loader = DataLoader(val_set, batch_size=16, shuffle=False)
+            test_loader = DataLoader(test_set, batch_size=16, shuffle=False)
 
         model = EEGNet(nb_classes=nb_classes, chans=chans_used, samples=n_samples, dropout_rate=0.25)
         trained_model, _, _ = train_model(
@@ -151,7 +144,7 @@ def run_channel_comparison_pipeline(global_dataset, ch_names, n_samples, device,
             epochs=epochs, lr=lr, device=device
         )
         
-        avg_loss, avg_acc = evaluate_model(trained_model, test_loader, device, num_classes=nb_classes)
+        avg_loss, avg_acc, *_ = evaluate_model(trained_model, test_loader, device, num_classes=nb_classes)
 
         results[label] = {
             "loss": avg_loss, "acc": avg_acc,
@@ -164,27 +157,31 @@ def run_channel_comparison_pipeline(global_dataset, ch_names, n_samples, device,
 # ============================================================
 # 4. Permutation Importance
 # ============================================================
-def _compute_accuracy(model, X, y, device):
-    model.eval()
-    with torch.no_grad():
-        outputs = model(X.to(device))
-        preds = torch.argmax(outputs, dim=1)
-        return (preds == y.to(device)).float().mean().item()
+def _compute_accuracy(model, X, y):
+    outputs = model(X)
+    preds = torch.argmax(outputs, dim=1)
+    return (preds == y).float().mean().item()
 
-def channel_permutation_importance(model, test_loader, device, ch_names, n_repeats=15):
+@torch.no_grad()
+def channel_permutation_importance(model, test_loader, device, ch_names, n_repeats=30):
     model.eval()
     all_X, all_y = _collect_loader(test_loader)
+    all_X = all_X.to(device)
+    all_y = all_y.to(device)
+    
     n_channels = all_X.shape[2]
-    baseline_acc = _compute_accuracy(model, all_X, all_y, device)
+    baseline_acc = _compute_accuracy(model, all_X, all_y)
 
     importances = np.zeros(n_channels)
     for ch in range(n_channels):
         drops = []
         for _ in range(n_repeats):
             X_perm = all_X.clone()
-            perm_idx = torch.randperm(X_perm.size(0))
+            
+            perm_idx = torch.randperm(X_perm.size(0), device=device)
+            
             X_perm[:, :, ch, :] = X_perm[perm_idx][:, :, ch, :]
-            acc = _compute_accuracy(model, X_perm, all_y, device)
+            acc = _compute_accuracy(model, X_perm, all_y)
             drops.append(baseline_acc - acc)
         importances[ch] = np.median(drops)
 
@@ -205,7 +202,7 @@ def _average_saliency_over_noise(explainer, X_batch, target_batch, n_noise_sampl
         attributions.append(attr)
     return torch.stack(attributions, dim=0).mean(dim=0)
 
-def _average_ig_over_baselines(explainer, X_batch, target_batch, n_baselines=5, baseline_scale=0.01, ig_steps=50):
+def _average_ig_over_baselines(explainer, X_batch, target_batch, n_baselines=5, baseline_scale=0.01, ig_steps=100):
     baselines = [torch.zeros_like(X_batch)]
     if n_baselines > 1:
         base_std = X_batch.std().detach().clamp(min=1e-6)
@@ -219,7 +216,7 @@ def _average_ig_over_baselines(explainer, X_batch, target_batch, n_baselines=5, 
     return torch.stack(attributions, dim=0).mean(dim=0)
 
 def channel_attribution_captum(model, test_loader, device, ch_names, method="ig",
-                               batch_size=32, ig_steps=50, saliency_noise_samples=10, 
+                               batch_size=32, ig_steps=100, saliency_noise_samples=10, 
                                saliency_noise_scale=0.01, ig_baselines=5, ig_baseline_scale=0.01):
     from captum.attr import Saliency, IntegratedGradients
 
@@ -269,7 +266,7 @@ def compare_importance_rankings(ch_names, ranking_dict):
 
 
 # ============================================================
-# 6. Plot-Funktionen (jetzt inkl. Errorbars)
+# 6. Plot-Funktionen
 # ============================================================
 def plot_channel_comparison(results_mean, results_std):
     labels = list(results_mean.keys())
@@ -279,7 +276,7 @@ def plot_channel_comparison(results_mean, results_std):
     plt.figure(figsize=(8, 6))
     bars = plt.bar(labels, accuracies, yerr=stds, capsize=6, color=['#4C72B0', '#55A868'], width=0.5, edgecolor='black')
     plt.ylabel('Test Accuracy (%)', fontsize=12)
-    plt.title('Direkter Vergleich (Mittelwert ± Std über 5 Runs)', fontsize=14)
+    plt.title('Direkter Vergleich', fontsize=14)
     plt.ylim(0, max(accuracies) + max(stds) + 15)
 
     for bar, std_val in zip(bars, stds):
@@ -359,14 +356,49 @@ def plot_methods_side_by_side(ch_names, results_dict, top_n=15):
         ax.grid(axis='y', linestyle='--', alpha=0.7)
 
     axes[0].set_ylabel('Normierte Wichtigkeit', fontsize=12)
-    fig.suptitle('Methodenvergleich (Mittelwert ± Std über 5 Runs)', fontsize=15)
+    fig.suptitle('Methodenvergleich (Mittelwert ± Std)', fontsize=15)
     plt.tight_layout()
     _save_figure("methods_comparison.png")
     plt.show()
 
 
+def plot_permutation_vs_ig(ch_names, perm_scores, perm_stds, perm_order, ig_scores, ig_stds, ig_order, top_n=15):
+    fig, axes = plt.subplots(1, 2, figsize=(12, 5), sharey=True)
+
+    for ax, (label, scores, stds, order) in zip(
+        axes,
+        [
+            ("Permutation Importance", perm_scores, perm_stds, perm_order),
+            ("Integrated Gradients", ig_scores, ig_stds, ig_order),
+        ],
+    ):
+        top_indices = order[:top_n]
+        top_names = [ch_names[i] for i in top_indices]
+        top_scores = np.array([scores[i] for i in top_indices], dtype=float)
+        top_stds = np.array([stds[i] for i in top_indices], dtype=float)
+
+        # Skalierung auf [0, 1] normieren
+        max_val = top_scores.max() if top_scores.max() > 0 else 1.0
+        normed_scores = top_scores / max_val
+        normed_stds = top_stds / max_val
+
+        ax.bar(top_names, normed_scores, yerr=normed_stds, capsize=4, color=_motor_channel_colors(top_names), edgecolor='black')
+        ax.set_title(label, fontsize=13)
+        ax.set_xticks(range(len(top_names)))
+        ax.set_xticklabels(top_names, rotation=45, ha='right', fontsize=10)
+        ax.grid(axis='y', linestyle='--', alpha=0.7)
+
+    axes[0].set_ylabel('Normierte Wichtigkeit', fontsize=12)
+    axes[0].set_ylim(0, 1.34)
+
+    fig.suptitle('Top 15 EEG-Kanäle: Permutation Importance vs. Integrated Gradients', fontsize=15)
+    plt.tight_layout()
+    _save_figure("permutation_vs_ig_top15.png")
+    plt.show()
+
+
 # ============================================================
-# 7. Aufruf (5 Seeds Pipeline)
+# 7. Aufruf
 # ============================================================
 if __name__ == "__main__":
     DATA_DIRECTORY = "Datensatz/BCICIV_1_asc"
@@ -385,12 +417,12 @@ if __name__ == "__main__":
             ds = BCIVDataset1_100Hz_Preprocessing(
                 cnt_path=filepath, l_freq=8.0, h_freq=30.0,
                 tmin=0.0, tmax=4.0, unsqueeze_channel=True,
-                exclude_foot=EXCLUDE_FOOT # NEU: Parameter übergeben
+                exclude_foot=EXCLUDE_FOOT
             )
             individual_datasets.append(ds)
             print(f"  -> Füge {os.path.basename(filepath)} hinzu.")
             
-        except SkipSubjectError as e: # NEU: Elegantes Abfangen
+        except SkipSubjectError as e:
             print(f"  -> Überspringe {os.path.basename(filepath)}: {e}")
         except Exception as e:
             print(f"❌ Fehler bei {os.path.basename(filepath)}: {e}")
@@ -405,8 +437,8 @@ if __name__ == "__main__":
     # Dynamische Klassenanzahl berechnen
     num_classes = 3 if EXCLUDE_FOOT else 4
 
-    # 2. Definiere 5 Seeds
-    seeds = [42, 101, 2024, 777, 999]
+    # 2. Definiere Seeds
+    seeds = [42, 101, 2024, 777, 999, 1234, 5678, 9876, 1111, 5555, 188]
     num_runs = len(seeds)
 
     # 3. Speicher für Ergebnisse initialisieren (für Mean & Std)
@@ -427,7 +459,6 @@ if __name__ == "__main__":
             nb_classes=num_classes
         )
         
-        # Genauigkeiten speichern
         for label in comparison_acc_all:
             comparison_acc_all[label].append(results[label]["acc"])
 
@@ -438,23 +469,31 @@ if __name__ == "__main__":
         # B) Permutation Importance
         print("\nBerechne Permutation Importance...")
         _, importances, _ = channel_permutation_importance(
-            full_model, full_test_loader, device, ch_names, n_repeats=10 
+            full_model, full_test_loader, device, ch_names, n_repeats=30 
         )
         importances_perm_all.append(importances)
 
         # C) Captum Integrated Gradients
         print("Berechne Integrated Gradients...")
         ig_scores, _ = channel_attribution_captum(
-            full_model, full_test_loader, device, ch_names, method="ig"
+            full_model, full_test_loader, device, ch_names, method="ig",
+            ig_steps=100, ig_baselines=1
         )
         scores_ig_all.append(ig_scores)
 
         # D) Captum Saliency
         print("Berechne Saliency...")
         sal_scores, _ = channel_attribution_captum(
-            full_model, full_test_loader, device, ch_names, method="saliency"
+            full_model, full_test_loader, device, ch_names, method="saliency",
+            saliency_noise_samples=30, saliency_noise_scale=0.05
         )
         scores_sal_all.append(sal_scores)
+
+        # Speicher freigeben am Ende jedes Seeds
+        if device == "mps":
+            torch.mps.empty_cache()
+        elif device == "cuda":
+            torch.cuda.empty_cache()
 
     # ============================================================
     # 5. Mittelwerte und Standardabweichung berechnen
@@ -468,7 +507,6 @@ if __name__ == "__main__":
         std_comparison[label] = {"acc": np.std(comparison_acc_all[label])}
         print(f"{label:20s} -> Avg Accuracy: {avg_comparison[label]['acc']*100:.2f}% (± {std_comparison[label]['acc']*100:.2f}%)")
 
-    # Arrays umwandeln und über die Runs (axis=0) aggregieren
     avg_importances_perm = np.mean(importances_perm_all, axis=0)
     std_importances_perm = np.std(importances_perm_all, axis=0)
 
@@ -483,14 +521,36 @@ if __name__ == "__main__":
     order_ig = np.argsort(avg_scores_ig)[::-1]
     order_sal = np.argsort(avg_scores_sal)[::-1]
 
+    # Ergebnisse speichern
+    _ensure_output_dir()
+    np.savez(
+        "output/importance_results.npz",
+        ch_names=np.array(ch_names),
+        comparison_acc_all=np.array([comparison_acc_all["Alle Kanäle"], comparison_acc_all["Nur C3/Cz/C4"]]),
+        importances_perm_all=importances_perm_all,
+        scores_ig_all=scores_ig_all,
+        scores_sal_all=scores_sal_all,
+    )
+    print("Ergebnisse erfolgreich unter 'output/importance_results.npz' gespeichert!")
+
     # ============================================================
-    # 6. Ergebnisse plotten (mit Mean und Errorbars)
+    # 6. Ergebnisse plotten
     # ============================================================
     plot_channel_comparison(avg_comparison, std_comparison)
     
     plot_permutation_importance(avg_importances_perm, std_importances_perm, order_perm, ch_names, top_n=20)
     plot_attribution_importance(avg_scores_ig, std_scores_ig, order_ig, ch_names, "Integrated Gradients")
     plot_attribution_importance(avg_scores_sal, std_scores_sal, order_sal, ch_names, "Saliency")
+    plot_permutation_vs_ig(
+        ch_names,
+        avg_importances_perm,
+        std_importances_perm,
+        order_perm,
+        avg_scores_ig,
+        std_scores_ig,
+        order_ig,
+        top_n=15,
+    )
 
     rankings = {
         "Permutation": order_perm,
