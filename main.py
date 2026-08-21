@@ -5,7 +5,7 @@ from torch.utils.data import DataLoader, random_split, ConcatDataset
 
 from dataset1_preprocessing import BCIVDataset1_100Hz_Preprocessing, SkipSubjectError
 from architektur import EEGNet, SimpleEEGCNN, train_model
-from evaluation import evaluate_model, plot_training_history 
+from evaluation import evaluate_model, plot_training_history, plot_evaluation_results
 
 def run_global_pipeline(data_dir, exclude_foot=False):
     device = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
@@ -20,11 +20,11 @@ def run_global_pipeline(data_dir, exclude_foot=False):
         try:
             dataset = BCIVDataset1_100Hz_Preprocessing(
                 cnt_path=filepath, l_freq=8.0, h_freq=30.0, tmin=0.0, tmax=4.0, unsqueeze_channel=True,
-                exclude_foot=exclude_foot # NEU
+                exclude_foot=exclude_foot
             )
             individual_datasets.append(dataset)
-        except SkipSubjectError as e: # NEU: Elegantes Überspringen
-            print(f"⏩ Info: Überspringe {os.path.basename(filepath)} -> {e}")
+        except SkipSubjectError as e:
+            print(f"Info: Überspringe {os.path.basename(filepath)} -> {e}")
         except Exception as e:
             print(f"❌ Fehler bei {os.path.basename(filepath)}: {e}")
             
@@ -37,9 +37,9 @@ def run_global_pipeline(data_dir, exclude_foot=False):
     # 2. Train / Val / Test Splits (70% / 15% / 15%)
     train_set, val_set, test_set = random_split(global_dataset, [0.70, 0.15, 0.15])
     
-    train_loader = DataLoader(train_set, batch_size=32, shuffle=True)
-    val_loader = DataLoader(val_set, batch_size=32, shuffle=False)
-    test_loader = DataLoader(test_set, batch_size=32, shuffle=False)
+    train_loader = DataLoader(train_set, batch_size=16, shuffle=True)
+    val_loader = DataLoader(val_set, batch_size=16, shuffle=False)
+    test_loader = DataLoader(test_set, batch_size=16, shuffle=False)
     
     # 3. Modell-Initialisierung
     _, _, n_channels, n_samples = individual_datasets[0].X.shape
@@ -58,7 +58,39 @@ def run_global_pipeline(data_dir, exclude_foot=False):
     plot_training_history(train_losses, val_losses)
     
     # 6. Evaluation
-    evaluate_model(trained_model, test_loader, device, num_classes=num_classes)
+    avg_loss, avg_acc, precision, recall, f1_score = evaluate_model(
+            trained_model, test_loader, device, num_classes=num_classes
+    )
+
+    class_names = {
+        0: "KLASSE 0 (Ruhe)",
+        1: "KLASSE 1 (Linke Hand)",
+        2: "KLASSE 2 (Rechte Hand)",
+        3: "KLASSE 3 (Fuß)"
+    }
+    
+    plot_evaluation_results(
+        avg_loss=avg_loss,
+        avg_acc=avg_acc,
+        precision=precision,
+        recall=recall,
+        f1_score=f1_score,
+        class_names=class_names,
+        save_path="output/eval_results.png"
+    )
+
+    import json
+
+    metrics = {
+        "avg_loss": avg_loss,
+        "avg_acc": avg_acc,
+        "precision": precision,
+        "recall": recall,
+        "f1_score": f1_score
+    }
+
+    with open("output/metrics.json", "w") as f:
+        json.dump(metrics, f, indent=4)
 
 if __name__ == "__main__":
     DATA_DIRECTORY = "Datensatz/BCICIV_1_asc"
